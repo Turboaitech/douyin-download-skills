@@ -1,213 +1,88 @@
 ---
 name: douyin-download
-description: Download a Douyin (抖音) video to disk, watermark-free. Use when the user gives a douyin.com or v.douyin.com link and wants the video/audio saved locally. yt-dlp does NOT work for Douyin on this machine — follow this skill instead.
+description: Download a single Douyin (抖音) video to disk, watermark-free, original quality. Use when the user gives a douyin.com or v.douyin.com video link (or 分享文案) and wants that video/audio saved locally. For a whole profile use douyin-profile-download. yt-dlp does NOT work for Douyin — follow this skill instead.
 ---
 
-# Douyin Download
+# Douyin Download (single video)
 
-Download 抖音 videos. **yt-dlp and the douyin-router script both fail on Douyin** (see "Why not yt-dlp" below) — use the routes here in order.
+## Output location (user rule, 2026-11-23)
 
-## Route A — the GUI app (fastest for a one-off)
+**Save to `Z:\douyin\<作者昵称>\YYYYMMDD-标题-awemeid.mp4`** — same per-author
+folder and naming as douyin-profile-download, so a later whole-profile run skips
+it. Not Desktop / Downloads unless the user names another place (`--dest <root>`).
 
-`C:\Users\boisg\Desktop\douyin - 快捷方式.lnk` → `douyin-downloader v5.5.0`.
-
-Launch it, paste the link, it saves to `~/Downloads` as `作者-标题-awemeid.mp4`.
-Only usable when the user can click; not scriptable. If the user wants it automated, or the app isn't running, go to Route B.
-
-## Route B — Chrome, `player.config.url` (scriptable, best quality) ⭐
-
-**Use this, not the DASH route below.** Verified 2026-08 (twice).
-
-Requires the `claude-in-chrome` tools. Load them first:
-
-```
-ToolSearch "select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__tabs_create_mcp"
-```
-
-### 1. Resolve the short link → aweme id
+## The command ⭐ (verified 2026-11-23)
 
 ```bash
-curl -sL -o /dev/null -w '%{url_effective}' "https://v.douyin.com/XXXXXX/"
+node ~/.claude/skills/douyin-profile-download/scripts/douyin_profile.mjs --single "<分享文案或链接>"
 ```
 
-### 2. Open `https://www.douyin.com/video/{aweme_id}`, wait for the player
+- Quote the whole share text — it has spaces and punctuation. The script pulls
+  the URL out itself.
+- Shares its code with douyin-profile-download (one script, `--single` = only
+  this video; without it a video link downloads the author's whole profile).
+- ~1 minute. Prints `DEST <folder>`, `[1/1] OK <size> <WxH> <file>`, then
+  `TIDY ...` (auto-cleanup of leftovers in the author folder), then
+  `SUMMARY ... ok=1`. The cover is saved too, to
+  `Z:\douyin\<作者昵称>\封面\<same name>.jpg`. Exit codes: 0 ok, 2 bad link, 4 image post / nothing
+  captured, 5 download failed (just rerun).
+- `--no-hd` downloads the 720p rung only (skips the 1080p mux).
 
-The xgplayer instance publishes its source list on `window.player` — but it can
-take **10+ seconds** to appear, not 3.5. Poll instead of a fixed wait:
+Audio only, afterwards: `ffmpeg -i "<file>.mp4" -vn -c:a copy "<file>.m4a"`.
+Verify: `ffprobe -v error -show_entries stream=codec_type,width,height,bit_rate -of compact "<file>"`
+— expect a video stream + an AAC ~128 kbps audio stream.
 
-```js
-let arr = [];
-for (let i = 0; i < 15 && !arr.length; i++) {
-  arr = window.player?.config?.url || [];
-  if (!arr.length) await new Promise(r => setTimeout(r, 2000));
-}
-arr.length
-```
+### How it works
 
-Do NOT call `video.play()` to "wake" the page — `await v.play()` can hang and
-eat the whole 45s CDP eval timeout. The config appears without playback.
+1. Short link → aweme id (follows the redirect).
+2. Opens `https://www.douyin.com/video/<id>` in a dedicated Chrome driven over
+   CDP (port 9333, profile `%LOCALAPPDATA%\dy-harvest-profile`; started
+   automatically). A fetch/XHR hook is installed with
+   `Page.addScriptToEvaluateOnNewDocument` **before** navigating, and captures
+   the page's own `aweme/detail` response.
+3. That response holds the full bitrate ladder with the 32-char `video_id`
+   (`play_addr.uri`, e.g. `v0300fg10000...`). The signature-free endpoint
+   `https://www.douyin.com/aweme/v1/play/?video_id=<id>&ratio=720p|1080p&line=0`
+   serves it with plain curl, no cookies.
+4. `dl_profile.py` downloads it: for 1080-class videos it muxes the 1080p video
+   with the 720p rung's AAC 128k audio (the 1080p rung only carries ~51k audio)
+   and validates the 1080p file (portrait videos have no real 1080 rung).
 
-### 3a. EASIEST: extract the signature-free `video_id` (preferred, 2026-08)
+Requirements: Chrome, Node 22+, Python 3 (stdlib only; the script prefers
+`~/.local/fastvideo/.venv`, else `python`, override with `DY_PYTHON`), ffmpeg +
+ffprobe on PATH. Env overrides: `DY_CHROME`, `DY_CDP_PORT`.
 
-`window.player.config.url` now contains `www.douyin.com/aweme/v1/play/` entries
-whose `video_id` param (32-char, `v0d00fg...`) is a **plain string you can
-return directly** — no privacy-guard issue, no location.href dance:
+## Fallback — only if the command breaks
 
-```js
-const arr = window.player.config.url;
-arr.map(o => { try { const u = new URL(o.src || o);
-  return u.pathname === '/aweme/v1/play/' ? u.searchParams.get('video_id') : null }
-  catch(e) { return null } }).filter(Boolean)[0]
-```
+Debug with the same CDP Chrome (port 9333); `Runtime.evaluate` over CDP returns
+URLs in full (the claude-in-chrome privacy guard that redacts query strings does
+not apply).
 
-Then download with no cookies/signature (same endpoint the profile bulk script
-uses — see douyin-profile-download's `dl_profile.py`, which also handles the
-1080p/720p mux; for a one-off, `ratio=720p` is safe, `1080p` needs validation):
+- **`window.player.config.url`** on the video page: sometimes contains
+  `aweme/v1/play/` entries with `video_id` (use as above); on 2026-10-14 it had
+  none and its CDN entries were **video-only DASH** tracks (`media-video-hvc1`),
+  not muxed MP4s. It is also session-dependent and can serve a low ~550 kbps
+  rung — check `br` / `qs` (qs=0 = original).
+- **DASH capture** (last resort, quality is whatever rung ABR picked): play the
+  page muted, read `performance.getEntriesByType('resource')` for the
+  `media-video-hvc1` and `media-audio-und-mp4a` URLs, drop the `range` params,
+  curl both with a desktop UA + `Referer: https://www.douyin.com/`, then
+  `ffmpeg -i v.mp4 -i a.m4a -c copy out.mp4`. Always ffprobe for an audio stream.
+- Don't `await video.play()` inside an eval — it can hang past the 45 s CDP timeout.
+- Don't trigger `alert`/`confirm` in the page.
 
-```bash
-curl -sL -A "$UA" -H "Referer: https://www.douyin.com/" \
-  "https://www.douyin.com/aweme/v1/play/?video_id={video_id}&ratio=720p&line=0" -o out.mp4
-```
+## Why not yt-dlp / douyin-router (verified broken 2026-08)
 
-### 3b. Fallback: CDN progressive MP4 via location.href
-
-The CDN entries are **progressive MP4s with audio muxed in**. The host changes
-over time — was `zjcdn.com`, now `v3-web.douyinvod.com` — so filter by
-"not douyin.com" rather than a hardcoded host. `qs=0` is 原画/original.
-
-```js
-const c = (window.player.config.url || []).filter(o => { try {
-  return !/www\.douyin\.com/.test(new URL(o.src || o).host) } catch(e){ return false } });
-const info = c.map(o => { const q = new URL(o.src).searchParams;
-                          return {br: +q.get('br'), qs: q.get('qs')}; });
-window.__hq = c[0].src;      // entries are pre-sorted best-first; verify via info
-location.href = window.__hq; // step 4 trick, fired in the same call
-JSON.stringify(info)         // safe to return — numbers only, no query string
-```
-
-### 4. (Route 3b only) Read the full URL back out (privacy-guard workaround)
-
-The extension's privacy guard **blocks any JS return value containing a query
-string**, so you cannot return or `console.log` the URL. Setting `location.href`
-to it and then calling `tabs_context_mcp` reports the tab URL **in full**.
-
-### 5. Download — that's it, no muxing
-
-```bash
-UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-curl -sL -A "$UA" -H "Referer: https://www.douyin.com/" "<qs=0 url>" -o "作者-标题-awemeid.mp4"
-```
-
-Verify with `ffprobe -v error -show_entries stream=codec_name,width,height,bit_rate ...`.
-Typical 电影早班车 解说 upload: 1280×720 H.264 ~900 kbps + AAC 128 kbps.
-
-Audio only: `ffmpeg -i out.mp4 -vn -c:a copy out.m4a`.
-
-## Route C — DASH segment scraping (fallback only)
-
-⚠️ **Quality trap:** this captures whatever rung the *adaptive-bitrate* player
-happened to fetch. Autoplaying muted in a small background tab, ABR picks the
-**lowest** rung — measured 1024×576 @ 517 kbps where Route B got 1280×720 @
-895 kbps for the same video. Only use this if `window.player.config.url` is
-missing.
-
-### 1. Resolve the short link → aweme id
-
-```bash
-curl -sL -o /dev/null -w '%{url_effective}' "https://v.douyin.com/XXXXXX/"
-```
-
-Pull the numeric `aweme_id` out of the effective URL. If the user already gave a
-`https://www.douyin.com/video/{id}` link, skip this.
-
-### 2. Open the video page
-
-`navigate` → `https://www.douyin.com/video/{aweme_id}` in a new tab.
-
-### 3. Start playback so DASH segments get requested
-
-`javascript_tool`:
-
-```js
-const v = document.querySelector('video');
-v.muted = true;
-await v.play();
-```
-
-Wait ~4 seconds. The player is MSE/blob, so `v.src` is a `blob:` URL and useless.
-The real segment URLs land in `performance.getEntriesByType('resource')`, on host
-`v5-dy-ov-experiment.zjcdn.com`:
-
-- one `.../media-video-hvc1/?...`  (video track)
-- one `.../media-audio-und-mp4a/?...` (audio track)
-
-Filter with something like:
-
-```js
-performance.getEntriesByType('resource')
-  .map(e => e.name)
-  .filter(n => n.includes('zjcdn.com') && n.includes('media-'))
-```
-
-### 4. Get the URLs out of the page (the important trick)
-
-The extension's privacy guard **blocks any JS return value containing a query
-string**, so you cannot just return or `console.log` those URLs — you'll get an
-empty/redacted result.
-
-Workaround: set the tab's own location to the URL, then read the tab URL back:
-
-```js
-location.href = "<the media-video-hvc1 url>";
-```
-
-Then call `tabs_context_mcp` — the tab's URL is reported **in full**, query string
-included. Copy it.
-
-Navigate back to the video page, replay (step 3), and repeat for the
-`media-audio-und-mp4a` URL.
-
-### 5. Download both tracks
-
-No cookies needed on the CDN — just a desktop UA and the Referer. The plain URL
-(no range params) streams the **entire** track:
-
-```bash
-UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-curl -sL -A "$UA" -H "Referer: https://www.douyin.com/" "<video-url>" -o _video.mp4
-curl -sL -A "$UA" -H "Referer: https://www.douyin.com/" "<audio-url>" -o _audio.m4a
-```
-
-### 6. Mux
-
-`ffmpeg` is already on PATH:
-
-```bash
-ffmpeg -y -i _video.mp4 -i _audio.m4a -c copy "out.mp4"
-rm _video.mp4 _audio.m4a
-```
-
-Result is watermark-free but at whatever rung ABR picked — see the quality
-warning at the top of Route C. Always prefer Route B.
-
-Audio only: skip the video track and keep `_audio.m4a`.
-
-## Why not yt-dlp / douyin-router
-
-Don't waste turns re-trying these — both were verified broken (2026-08):
-
-- **yt-dlp** (`"C:/Users/boisg/anaconda3/python.exe" -m yt_dlp`, v2026.03.17) errors
-  `Fresh cookies (not necessarily logged in) are needed`. A bare `ttwid` isn't
-  enough — it needs `msToken` + `a_bogus`. `--cookies-from-browser chrome` fails
-  with `Could not copy Chrome cookie database` while Chrome is running.
-- **`github.com/topboss9527/douyin-router`** (`douyin_dl.sh`) parses `_ROUTER_DATA`
-  from `iesdouyin.com/share/video/{id}` with an iPhone UA. Douyin no longer SSRs
-  the payload there — the page returns a ~33KB captcha/verify stub with zero
-  `play_addr`. Adding the full `share_sign` params doesn't help.
+- **yt-dlp** errors `Fresh cookies (not necessarily logged in) are needed`; it
+  needs `msToken` + `a_bogus`, and `--cookies-from-browser chrome` can't copy the
+  cookie DB while Chrome runs.
+- **iesdouyin share page** (`iesdouyin.com/share/video/<id>`, what the old
+  douyin-router script parsed) now returns a ~33 KB captcha stub with no
+  `play_addr`.
 
 ## Notes
 
-- Windows console + Chinese filenames: wrap stdout when scripting in Python —
-  `sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')`.
-- Don't trigger JS `alert`/`confirm` in the page — it freezes the extension.
-- Name the output after 作者-标题 when you can read them off the page.
+- Git Bash garbles Chinese filenames on Z: in some commands — if you rename or
+  move files, do it in PowerShell.
+- Python on Windows with Chinese output: set `PYTHONIOENCODING=utf-8` (the
+  script already does this for `dl_profile.py`).

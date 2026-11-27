@@ -5,6 +5,77 @@ description: Bulk-download every video from a Douyin (抖音) user's profile/hom
 
 # Douyin Profile — Bulk Download
 
+## Output location (user rule, 2026-11-23)
+
+**Default destination is `Z:\douyin\<作者昵称>\`** — one folder per author, files
+`YYYYMMDD-标题-awemeid.mp4`. Never Desktop or Downloads unless the user names
+another place. After the download, the folder must be organized: only the
+videos + `_download.log` / `_failed.tsv` in it, nothing stray.
+
+**Covers (封面)** (since 2026-11-23): every video's cover is saved to
+`Z:\douyin\<作者昵称>\封面\<same name as the video>.jpg` — the author's own
+poster (`video.dynamic_cover`, ~1400×1900, webp → JPEG q2), falling back to
+`cover_original_scale` / `origin_cover` (those are just a 360p frame). Covers go
+first in one pass because their signed URLs expire within hours. Re-running a
+finished profile backfills missing covers without re-downloading videos.
+
+**⚠️ EVERY download ends organized into series folders — mandatory, unasked**
+(user rule 2026-11-27: "下载后怎么没有整理？？"). A download is NOT done while any
+`.mp4` sits in the author root. Flow:
+
+1. The script ends with `ORGANIZE_NEEDED <dest>: N video(s) in the author root`
+   when there is no `<dest>\_series.rules` yet (first download of an author) or
+   new titles matched no rule.
+2. List the root titles, decide the series, dry-run, then save + apply:
+   `"$HOME/.local/fastvideo/.venv/Scripts/python.exe" scripts/organize_series.py --dest <author dir> --save --rule "系列=regex" ... --rule "其他动画=."`
+   (`--save` writes/extends `<author>\_series.rules`; a catch-all `x=.` stays last).
+   Plain `python` is the Microsoft Store stub on this PC — use the fastvideo venv.
+3. From then on `douyin_profile.mjs` applies `_series.rules` itself after every
+   download (newcomers are sorted with no agent step), and only prints
+   `ORGANIZE_NEEDED` if something still lands in the root.
+
+Report the per-series counts to the user with the SUMMARY.
+
+**Series grouping rules**: group the videos by show/series into
+`<作者昵称>\<系列名>\` (season variants merged into one folder, e.g.
+`《钉子镇第一季》`/`《钉子镇第二季》` → `钉子镇`; one-off live-action films →
+`电影解说`, one-off cartoons → `其他动画`, misc → `其他`), keep the file names
+unchanged, and move each cover to `<系列名>\封面\`. `dl_profile.py` finds videos
+by `-<aweme_id>.mp4` **recursively**, so a re-run still skips them, rebuilds land
+back in their series folder, and covers are looked up in `<video dir>\封面\`.
+Brand-new videos land in the author root; sort them in afterwards.
+Use `scripts/organize_series.py --dest <author dir> --rule "<folder>=<title regex>" ... [--dry-run]`
+(first matching rule wins, unmatched → `其他`, covers move to `<series>\封面\`,
+only root videos are moved). The Hermes copy of this skill runs it after every download.
+
+**The script organizes automatically** (since 2026-11-23): the row list goes to
+the temp dir, and when the download ends it deletes `*.part` leftovers from
+killed runs, any `_rows.tsv`, and `_failed.tsv` when nothing failed, then prints
+`TIDY <dest>: N mp4 files, removed M leftover file(s)` before `SUMMARY`.
+Don't run two downloads into the **same author folder** at once — the tidy step
+of the first one would delete the other's in-flight `.part` files.
+
+## Use this first: one command (works on this PC)
+
+```bash
+node ~/.claude/skills/douyin-profile-download/scripts/douyin_profile.mjs "<分享文案或链接>" > Z:/douyin/_last_run.log 2>&1
+```
+
+Flags: `--dest <root>` (default `Z:\douyin`), `--harvest-only`, `--no-hd`,
+`--single` (only the linked video — this is what the douyin-download skill uses).
+Env overrides: `DY_PYTHON`, `DY_CHROME`, `DY_CDP_PORT`. Needs Chrome + Node 22+
++ Python 3 (stdlib only) + ffmpeg/ffprobe on PATH. It launches its own Chrome
+with `--remote-debugging-port=9333` and profile dir `%LOCALAPPDATA%\dy-harvest-profile`
+(scan the QR once; the login persists).
+
+Run with `run_in_background: true`. It accepts a profile link **or a single
+video link** (finds the author), harvests via CDP Chrome :9333 (captures page 1,
+filters out recommendation-feed videos), and downloads to `Z:\douyin\<昵称>\`.
+Read `harvest:` / `DEST` lines from the log; last lines are `SUMMARY ...` and,
+if the folder still needs sorting, `ORGANIZE_NEEDED ...` → do the series step above.
+Resumable — rerun the same command. Prints `QR_SCREENSHOT <png>` if logged out.
+The manual procedure below is the fallback / reference for how it works.
+
 Downloads a whole 主页 at 原画 quality. Roughly **10 tool calls + one background
 job**, regardless of how many hundreds of videos there are.
 
@@ -68,7 +139,7 @@ href contains the target sec_uid.
 ```bash
 "C:/Users/boisg/anaconda3/python.exe" -u "C:/Users/boisg/.claude/skills/douyin-profile-download/scripts/dl_profile.py" \
   --rows "C:/Users/boisg/Downloads/dy_rows.tsv" \
-  --dest "C:/Users/boisg/Desktop/<作者名>" 2>&1 | tee -a "C:/Users/boisg/Desktop/<作者名>/_download.log"
+  --dest "Z:/douyin/<作者名>" 2>&1 | tee -a "Z:/douyin/<作者名>/_download.log"
 ```
 
 Run it with `run_in_background: true` — a 400-video profile takes 2–3 hours and
@@ -99,6 +170,11 @@ Keep that validation.
 
 Also note `ratio=1080p` on a 720-class video returns a **1024×576** rung — lower,
 not higher. Only the validation makes this safe.
+
+When the 1080p rung downloads but fails validation, the 720p file is saved with
+the mp4 comment tag `dy:no1080`; `existing()` accepts tagged files. Without the
+tag such a video (e.g. 960×720 clips that advertise h=1080) was deleted and
+re-downloaded on **every** re-run (fixed 2026-11-23).
 
 ## Page 1 may not be capturable — check 作品 count before worrying
 

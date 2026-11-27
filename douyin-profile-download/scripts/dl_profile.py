@@ -2,7 +2,11 @@
 """Bulk-download a Douyin profile's videos from a harvested TSV.
 
 TSV columns (tab separated, no header):
-    aweme_id \t video_id \t height \t create_time \t title
+    aweme_id \t video_id \t height \t create_time \t title [\t cover_url]
+
+Covers (optional 6th column) are saved first, all in one pass, because their
+signed URLs expire within hours while a big profile takes longer than that:
+    <dest>/封面/<same name as the video>.jpg
 
 Usage:
     python dl_profile.py --rows rows.tsv --dest "C:\\path\\to\\out"
@@ -36,12 +40,89 @@ def load(path):
                 h = int(p[2])
             except ValueError:
                 h = 720
-            try:
-                date = datetime.datetime.fromtimestamp(int(p[3])).strftime('%Y%m%d')
-            except Exception:
-                date = '00000000'
-            rows.append((p[0], p[1], h, date, p[4]))
+            if re.match(r'^(19|20)\d{6}$', p[3]):
+                date = p[3]          # already YYYYMMDD (rows from _failed.tsv)
+            else:
+                try:
+                    date = datetime.datetime.fromtimestamp(int(p[3])).strftime('%Y%m%d')
+                except Exception:
+                    date = '00000000'
+            rows.append((p[0], p[1], h, date, p[4], p[5] if len(p) > 5 else ''))
     return rows
+
+
+COVER_DIR = u'封面'
+
+
+def find_video(dest, aid):
+    """Path of an existing -<aid>.mp4 anywhere under dest. Author folders get
+    organized into per-series subfolders after download, so search recursively
+    or a re-run re-downloads everything that was moved."""
+    for root, _dirs, files in os.walk(dest):
+        for n in files:
+            if n.endswith('-%s.mp4' % aid):
+                return os.path.join(root, n)
+    return None
+
+
+def video_base(dest, aid, date, title):
+    """Name shared by the video and its cover: an existing -<aid>.mp4 wins,
+    else the name the video will get."""
+    p = find_video(dest, aid)
+    if p:
+        return os.path.basename(p)[:-4]
+    return "%s-%s-%s" % (date, sanitize(title), aid)
+
+
+def cover_path(dest, aid, date, title):
+    """Covers live in a 封面 folder next to their video (dest/封面 for new or
+    unorganized videos, <series>/封面 once organized)."""
+    p = find_video(dest, aid)
+    vdir = os.path.dirname(p) if p else dest
+    return os.path.join(vdir, COVER_DIR, video_base(dest, aid, date, title) + '.jpg')
+
+
+def fetch_cover(url, dst):
+    """Download a cover (often webp) and store it as a real JPEG. Never raises."""
+    if not url:
+        return False
+    raw = dst + '.img.part'
+    tmp = dst + '.part'
+    try:
+        r = subprocess.run(['curl', '-sL', '--fail', '--connect-timeout', '20', '--max-time', '120',
+                            '-A', UA, '-H', 'Referer: https://www.douyin.com/', url, '-o', raw])
+        if r.returncode != 0 or not os.path.exists(raw) or os.path.getsize(raw) < 1024:
+            return False
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', raw, '-frames:v', '1',
+                            '-q:v', '2', '-f', 'image2', '-c:v', 'mjpeg', tmp])
+        if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
+            return False
+        return rename(tmp, dst)
+    except Exception:
+        return False
+    finally:
+        rm(raw)
+        rm(tmp)
+
+
+def covers_pass(dest, rows):
+    todo = [r for r in rows if r[5]]
+    if not todo:
+        return
+    have = got = bad = 0
+    for aid, vid, h, date, title, cover in todo:
+        dst = cover_path(dest, aid, date, title)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.exists(dst) and os.path.getsize(dst) >= 1024:
+            have += 1
+            continue
+        if fetch_cover(cover, dst):
+            got += 1
+        else:
+            bad += 1
+            print("cover FAIL %s" % aid)
+    print("covers: new=%d have=%d fail=%d (in <video dir>/%s)" % (got, have, bad, COVER_DIR))
+    sys.stdout.flush()
 
 
 def rm(path):
@@ -121,21 +202,36 @@ def existing(dest, aid, row_h, want_hd):
     """Return path of a good existing file, else None (deleting bad ones).
     An HD-eligible row is rebuilt if its file still has the thin 51kbps audio
     or never got upgraded past 720p."""
-    for n in os.listdir(dest):
-        if not n.endswith('-%s.mp4' % aid):
-            continue
-        p = os.path.join(dest, n)
+    p = find_video(dest, aid)
+    if p:
         info = probe(p)
         if os.path.getsize(p) < MIN_OK or info is None:
             rm(p)
             return None
         if want_hd and hd_eligible(row_h):
             ab = audio_bitrate(p)
-            if (ab is not None and ab < 100000) or min(info[1], info[2]) < 1080:
+            thin_audio = ab is not None and ab < 60000
+            low_res = min(info[1], info[2]) < 1080 and not has_no1080_tag(p)
+            if thin_audio or low_res:
                 rm(p)
                 return None
         return p
     return None
+
+
+NO1080 = 'dy:no1080'
+
+
+def has_no1080_tag(path):
+    """True when an earlier run found this clip's 1080p rung invalid, so the
+    720p file is already the best there is (stops an endless rebuild loop)."""
+    try:
+        out = subprocess.check_output(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format_tags=comment',
+             '-of', 'csv=p=0', path], stderr=subprocess.STDOUT)
+        return NO1080 in out.decode('utf-8', 'replace')
+    except Exception:
+        return False
 
 
 def fetch(vid, row_h, dst, want_hd):
@@ -151,8 +247,10 @@ def fetch(vid, row_h, dst, want_hd):
         rm(base)
         return None
 
+    no1080 = False
     if want_hd and hd_eligible(row_h) and min(pa[1], pa[2]) < 1080:
         hd = dst + '.v.part'
+        no1080 = True   # unless the 1080p rung downloads AND validates below
         if curl(play_url(vid, '1080p'), hd):
             pb = probe(hd)
             if pb and abs(pb[0] - pa[0]) < 1.0 and pb[1] * pb[2] > pa[1] * pa[2]:
@@ -169,6 +267,18 @@ def fetch(vid, row_h, dst, want_hd):
                         return dst
                 rm(tmp)
             rm(hd)
+        else:
+            no1080 = False  # download error, not proof there is no 1080 rung: retry next run
+    if no1080:
+        # tag the 720p file so existing() won't rebuild it on every re-run
+        tmp = dst + '.part'
+        r = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', base, '-map', '0',
+                            '-c', 'copy', '-metadata', 'comment=' + NO1080,
+                            '-movflags', '+faststart', '-f', 'mp4', tmp])
+        if r.returncode == 0 and probe(tmp) and rename(tmp, dst):
+            rm(base)
+            return dst
+        rm(tmp)
     if not rename(base, dst):
         return None
     return dst
@@ -190,14 +300,18 @@ def main():
 
     ok = skip = fail = 0
     failed = []
-    for i, (aid, vid, h, date, title) in enumerate(rows, 1):
+    covers_pass(dest, rows)
+
+    for i, (aid, vid, h, date, title, cover) in enumerate(rows, 1):
+        prev = find_video(dest, aid)   # a rebuild lands back in its series folder
         have = existing(dest, aid, h, want_hd)
         if have:
             skip += 1
             print("[%d/%d] SKIP %s" % (i, len(rows), os.path.basename(have)))
             sys.stdout.flush()
             continue
-        dst = os.path.join(dest, "%s-%s-%s.mp4" % (date, sanitize(title), aid))
+        ddir = os.path.dirname(prev) if prev else dest
+        dst = os.path.join(ddir, "%s-%s-%s.mp4" % (date, sanitize(title), aid))
         got = None
         for attempt in range(1, RETRIES + 1):
             got = fetch(vid, h, dst, want_hd)
@@ -212,7 +326,7 @@ def main():
                 ('%dx%d' % (p[1], p[2])) if p else '?', os.path.basename(got)))
         else:
             fail += 1
-            failed.append('\t'.join([aid, vid, str(h), str(date), title]))
+            failed.append('\t'.join([aid, vid, str(h), str(date), title, cover]))
             print("[%d/%d] FAIL %s (%s)" % (i, len(rows), aid, title))
         sys.stdout.flush()
         time.sleep(0.8)
