@@ -176,6 +176,16 @@ the mp4 comment tag `dy:no1080`; `existing()` accepts tagged files. Without the
 tag such a video (e.g. 960×720 clips that advertise h=1080) was deleted and
 re-downloaded on **every** re-run (fixed 2026-11-23).
 
+## Capture = CDP network log, not the in-page hook (2026-11-27)
+
+`douyin_profile.mjs` reads the `aweme/post` response bodies with
+`Network.getResponseBody`. That XHR now goes to `www-hj.douyin.com` through
+the rc-client-security SDK, and the injected fetch/XHR hook saw **0 works**
+even though the page was logged in and loaded all 106. Symptom:
+`scroll round N: 0 works captured` / `nothing harvested`. The hook is kept only
+as a second source. The manual `harvest.js` blocks below have the same
+weakness, so use the script.
+
 ## Page 1 may not be capturable — check 作品 count before worrying
 
 **Not always a problem**: on a 43-video profile (2026-08) the hook captured ALL

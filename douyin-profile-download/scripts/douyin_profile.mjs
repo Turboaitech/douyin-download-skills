@@ -124,8 +124,9 @@ async function ensureChrome() {
 
 function cdp(wsUrl) {
   const ws = new WebSocket(wsUrl);
-  let id = 0; const pending = new Map();
-  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); } };
+  let id = 0; const pending = new Map(); const handlers = [];
+  ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); }
+    else if (m.method) handlers.forEach((h) => { try { h(m); } catch {} }); };
   const ready = new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   const send = (method, params = {}) => new Promise((res, rej) => { const i = ++id; pending.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params })); });
   const evaluate = async (expr) => {
@@ -133,7 +134,7 @@ function cdp(wsUrl) {
     if (r.exceptionDetails) throw new Error("page eval: " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
     return r.result.value;
   };
-  return { ready, send, evaluate, close: () => ws.close() };
+  return { ready, send, evaluate, onEvent: (h) => handlers.push(h), close: () => ws.close() };
 }
 
 const HOOK = `(() => {
@@ -154,8 +155,29 @@ async function harvest(secUid) {
   const c = cdp(t.webSocketDebuggerUrl);
   await c.ready;
   try {
-    await c.send("Page.enable"); await c.send("Runtime.enable"); await c.send("Network.enable");
+    await c.send("Page.enable"); await c.send("Runtime.enable");
+    await c.send("Network.enable", { maxTotalBufferSize: 200e6, maxResourceBufferSize: 20e6 });
     await c.send("Page.addScriptToEvaluateOnNewDocument", { source: HOOK });
+    // Primary capture = CDP network log. Since 2026-11-27 the in-page fetch/XHR
+    // hook sees nothing (the aweme/post XHR goes to www-hj.douyin.com through
+    // the rc-client-security SDK), so the page hook is only a second source.
+    const netCap = []; const postReqs = new Set();
+    c.onEvent((m) => {
+      if (m.method === "Network.responseReceived" && /aweme\/post/.test(m.params.response.url) && m.params.type !== "Preflight") postReqs.add(m.params.requestId);
+      if (m.method === "Network.loadingFinished" && postReqs.has(m.params.requestId)) {
+        postReqs.delete(m.params.requestId);
+        c.send("Network.getResponseBody", { requestId: m.params.requestId }).then((b) => {
+          const j = JSON.parse(b.base64Encoded ? Buffer.from(b.body, "base64").toString("utf8") : b.body);
+          (j.aweme_list || []).forEach((a) => { if (a && a.aweme_id) netCap.push(a); });
+        }).catch(() => {});
+      }
+    });
+    const mine = async () => {
+      let page = [];
+      try { page = await c.evaluate(`JSON.stringify((window.__cap || []).filter(a => a.author && a.author.sec_uid === ${JSON.stringify(secUid)}))`).then(JSON.parse); } catch {}
+      const by = {}; for (const a of [...netCap, ...page]) if (a.author && a.author.sec_uid === secUid) by[a.aweme_id] = a;
+      return Object.values(by);
+    };
     const profileUrl = "https://www.douyin.com/user/" + secUid;
     const loggedIn = async () => (await c.send("Network.getCookies", { urls: ["https://www.douyin.com"] })).cookies.some((k) => k.name === "sessionid" && k.value);
 
@@ -180,30 +202,28 @@ async function harvest(secUid) {
 
     let last = -1, still = 0;
     for (let round = 0; round < 60 && still < 3; round++) {
-      const n = await c.evaluate(`(async () => {
+      await c.evaluate(`(async () => {
         const sc = document.querySelector('.parent-route-container') || document.scrollingElement;
         for (let i = 0; i < 15; i++) { sc.scrollTop = sc.scrollHeight; await new Promise(r => setTimeout(r, 1500)); }
-        return new Set((window.__cap || []).filter(a => a.author && a.author.sec_uid === ${JSON.stringify(secUid)}).map(a => a.aweme_id)).size;
+        return 1;
       })()`);
+      await sleep(1000);
+      const n = (await mine()).length;
       log(`  scroll round ${round + 1}: ${n} works captured`);
       if (works && n >= works) break;
       still = n === last ? still + 1 : 0; last = n;
     }
 
-    return await c.evaluate(`(() => {
-      const clean = s => (s || '').replace(/[\\\\\\/:*?"<>|\\r\\n\\t]/g, ' ').replace(/#\\S+/g, '').replace(/\\s+/g, ' ').trim().slice(0, 60);
-        const coverOf = a => { const v = a.video || {}; for (const k of ['dynamic_cover', 'cover_original_scale', 'origin_cover', 'cover']) { const u = v[k] && v[k].url_list && v[k].url_list[0]; if (u) return u; } return ''; };
-      const by = {}; (window.__cap || []).forEach(a => { if (a.author && a.author.sec_uid === ${JSON.stringify(secUid)}) by[a.aweme_id] = a; });
-      const all = Object.values(by); let images = 0; const rows = [];
-      let nickname = '';
-      for (const a of all) {
-        nickname = nickname || a.author.nickname || '';
-        const br = ((a.video && a.video.bit_rate) || []).slice().sort((x, y) => y.bit_rate - x.bit_rate)[0];
-        if (!br || !br.play_addr || (a.images && a.images.length)) { images++; continue; }
-        rows.push([a.aweme_id, br.play_addr.uri, br.play_addr.height, a.create_time, clean(a.desc), coverOf(a)].join('\\t'));
-      }
-      return { nickname, rows, images, total: all.length };
-    })()`).then((r) => ({ ...r, works }));
+    const clean = (s) => (s || "").replace(/[\\/:*?"<>|\r\n\t]/g, " ").replace(/#\S+/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+    const coverOf = (a) => { const v = a.video || {}; for (const k of ["dynamic_cover", "cover_original_scale", "origin_cover", "cover"]) { const u = v[k] && v[k].url_list && v[k].url_list[0]; if (u) return u; } return ""; };
+    const all = await mine(); let images = 0; const rows = []; let nickname = "";
+    for (const a of all) {
+      nickname = nickname || a.author.nickname || "";
+      const br = ((a.video && a.video.bit_rate) || []).slice().sort((x, y) => y.bit_rate - x.bit_rate)[0];
+      if (!br || !br.play_addr || (a.images && a.images.length)) { images++; continue; }
+      rows.push([a.aweme_id, br.play_addr.uri, br.play_addr.height, a.create_time, clean(a.desc), coverOf(a)].join("\t"));
+    }
+    return { nickname, rows, images, total: all.length, works };
   } finally {
     try { await c.send("Page.close"); } catch {}
     c.close();
