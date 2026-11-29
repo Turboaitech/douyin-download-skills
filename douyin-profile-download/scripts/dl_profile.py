@@ -240,7 +240,12 @@ def fetch(vid, row_h, dst, want_hd):
     same clip with more pixels (portrait clips advertise h=1280 but have no
     real 1080 rung -- validation, not the advertised height, decides)."""
     base = dst + '.a.part'
-    if not curl(play_url(vid, '720p'), base):
+    got_base = False
+    for ratio in ('720p', 'default', '540p'):   # old clips: 720p rung may 404, CDN keeps default/540p
+        if curl(play_url(vid, ratio), base):
+            got_base = True
+            break
+    if not got_base:
         return None
     pa = probe(base)
     if pa is None:

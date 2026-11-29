@@ -10,7 +10,8 @@ description: Bulk-download every video from a Douyin (抖音) user's profile/hom
 **Default destination is `Z:\douyin\<作者昵称>\`** — one folder per author, files
 `YYYYMMDD-标题-awemeid.mp4`. Never Desktop or Downloads unless the user names
 another place. After the download, the folder must be organized: only the
-videos + `_download.log` / `_failed.tsv` in it, nothing stray.
+videos + `_download.log` / `_failed.tsv` / `_series.rules` / `_logs\` in it, nothing stray.
+The `Z:\douyin` root itself holds **only author folders**; never put logs or videos there.
 
 **Covers (封面)** (since 2026-11-23): every video's cover is saved to
 `Z:\douyin\<作者昵称>\封面\<same name as the video>.jpg` — the author's own
@@ -58,8 +59,16 @@ of the first one would delete the other's in-flight `.part` files.
 ## Use this first: one command (works on this PC)
 
 ```bash
-node ~/.claude/skills/douyin-profile-download/scripts/douyin_profile.mjs "<分享文案或链接>" > Z:/douyin/_last_run.log 2>&1
+node ~/.claude/skills/douyin-profile-download/scripts/douyin_profile.mjs "<分享文案或链接>"
 ```
+
+**⚠️ Never redirect output into `Z:\douyin\` (user rule 2026-11-28).** No
+`> Z:/douyin/_last_run.log`, no `_last_run2.log` / `_last_run5h.log` for retries;
+that is how 36 stray logs piled up in the root. The script keeps its own log:
+`%TEMP%\douyin-runs\current.log` (reset every run, use it for progress greps),
+then `<作者>\_logs\run-<timestamp>.log` once the author is known (it prints
+`RUN_LOG <path>`; the last 10 are kept). Retries need no new log name. **Only author
+folders live in the `Z:\douyin` root.** No logs, no loose videos, no scratch files.
 
 Flags: `--dest <root>` (default `Z:\douyin`), `--harvest-only`, `--no-hd`,
 `--single` (only the linked video — this is what the douyin-download skill uses).

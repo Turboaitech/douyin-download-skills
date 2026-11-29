@@ -45,6 +45,37 @@ const log = (...m) => console.log(...m);
 
 if (!input) { console.error("usage: node douyin_profile.mjs \"<douyin link or share text>\" [--dest Z:\\douyin]"); process.exit(2); }
 
+// ------------------------------------------------------------ run log (2026-11-28)
+// The script keeps its OWN run log, so nobody redirects into the Z:\douyin root
+// again (that produced 36 "_last_runNx.log" files). Everything printed is teed to
+// %TEMP%\douyin-runs\run-<ts>.log; once the author is known the file moves to
+// <author>\_logs\run-<ts>.log (last 10 kept). Runs that die before the author is
+// known stay in %TEMP%\douyin-runs. Never write anything into DEST_ROOT itself.
+const RUN_TS = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15); // local time
+let runLog = path.join(os.tmpdir(), "douyin-runs", `run-${RUN_TS}.log`);
+fs.mkdirSync(path.dirname(runLog), { recursive: true });
+// Fixed path for progress checks (Hermes greps it): reset at every run start.
+const CURRENT_LOG = path.join(path.dirname(runLog), "current.log");
+try { fs.writeFileSync(CURRENT_LOG, ""); } catch {}
+for (const stream of [process.stdout, process.stderr]) {
+  const orig = stream.write.bind(stream);
+  stream.write = (chunk, ...rest) => {
+    try { fs.appendFileSync(runLog, chunk); } catch {}
+    try { fs.appendFileSync(CURRENT_LOG, chunk); } catch {}
+    return orig(chunk, ...rest);
+  };
+}
+function adoptRunLog(dest) {
+  const dir = path.join(dest, "_logs");
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, path.basename(runLog));
+  try { fs.renameSync(runLog, target); } catch { try { fs.copyFileSync(runLog, target); fs.unlinkSync(runLog); } catch {} }
+  runLog = target;
+  const old = fs.readdirSync(dir).filter((n) => /^run-.*\.log$/.test(n)).sort().slice(0, -10);
+  for (const n of old) { try { fs.unlinkSync(path.join(dir, n)); } catch {} }
+  console.log("RUN_LOG " + runLog);
+}
+
 // ------------------------------------------------------------ 1. link -> sec_uid
 async function resolveSecUid(text) {
   const m = text.match(/https?:\/\/[^\s，。]+/);
@@ -127,6 +158,7 @@ function cdp(wsUrl) {
   let id = 0; const pending = new Map(); const handlers = [];
   ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(m.error.message)) : p.res(m.result); }
     else if (m.method) handlers.forEach((h) => { try { h(m); } catch {} }); };
+  ws.onclose = () => { for (const p of [...pending.values()]) p.rej(new Error("cdp socket closed")); pending.clear(); };
   const ready = new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   const send = (method, params = {}) => new Promise((res, rej) => { const i = ++id; pending.set(i, { res, rej }); ws.send(JSON.stringify({ id: i, method, params })); });
   const evaluate = async (expr) => {
@@ -152,6 +184,7 @@ const HOOK = `(() => {
 async function harvest(secUid) {
   await ensureChrome();
   const t = await (await fetch(`http://127.0.0.1:${PORT}/json/new?about:blank`, { method: "PUT" })).json();
+  const tabId = t.id;
   const c = cdp(t.webSocketDebuggerUrl);
   await c.ready;
   try {
@@ -200,23 +233,44 @@ async function harvest(secUid) {
     const works = await c.evaluate(`(() => { const m = document.body.innerText.match(/作品\\s*(\\d+)/); return m ? +m[1] : null; })()`);
     log("profile 作品 count: " + (works ?? "?"));
 
+    const evalT = async (expr, ms = 25000) => Promise.race([
+      c.evaluate(expr).catch(() => null),
+      sleep(ms).then(() => null),
+    ]);
     let last = -1, still = 0;
-    for (let round = 0; round < 60 && still < 3; round++) {
-      await c.evaluate(`(async () => {
-        const sc = document.querySelector('.parent-route-container') || document.scrollingElement;
-        for (let i = 0; i < 15; i++) { sc.scrollTop = sc.scrollHeight; await new Promise(r => setTimeout(r, 1500)); }
-        return 1;
-      })()`);
-      await sleep(1000);
-      const n = (await mine()).length;
-      log(`  scroll round ${round + 1}: ${n} works captured`);
-      if (works && n >= works) break;
-      still = n === last ? still + 1 : 0; last = n;
+    for (let round = 0; round < 80 && still < 3; round++) {
+      // Scroll via a fire-and-forget eval (no in-page await): background-tab
+      // timer throttling hangs awaited page loops and kills the whole run
+      // with "unsettled top-level await" (exit 13). bringToFront keeps the
+      // tab out of throttled-background mode; evalT bounds every eval so a
+      // hung call degrades to a skipped round instead of a dead process.
+      try { c.send("Page.bringToFront").catch(() => {}); } catch {}
+      await evalT(`(() => { const sc = document.querySelector('.parent-route-container') || document.scrollingElement; sc.scrollTop = sc.scrollHeight; return 1; })()`, 10000);
+      await sleep(1500);
+      await evalT(`(() => { const sc = document.querySelector('.parent-route-container') || document.scrollingElement; sc.scrollTop = sc.scrollHeight; return 1; })()`, 10000);
+      await sleep(1500);
+      const n = (await evalT(`JSON.stringify((window.__cap || []).filter(a => a.author && a.author.sec_uid === ${JSON.stringify(secUid)}))`, 30000).then(JSON.parse)) || [];
+      const by = {}; for (const a of [...netCap, ...n]) if (a.author && a.author.sec_uid === secUid) by[a.aweme_id] = a;
+      const total = Object.keys(by).length;
+      log(`  scroll round ${round + 1}: ${total} works captured`);
+      if (works && total >= works) break;
+      still = total === last ? still + 1 : 0; last = total;
     }
 
     const clean = (s) => (s || "").replace(/[\\/:*?"<>|\r\n\t]/g, " ").replace(/#\S+/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
     const coverOf = (a) => { const v = a.video || {}; for (const k of ["dynamic_cover", "cover_original_scale", "origin_cover", "cover"]) { const u = v[k] && v[k].url_list && v[k].url_list[0]; if (u) return u; } return ""; };
-    const all = await mine(); let images = 0; const rows = []; let nickname = "";
+    // bounded final read: a hung eval here used to leave the top-level await
+    // unsettled (exit 13) and throw away the whole harvest
+    let all = [];
+    try {
+      const pageRaw = await Promise.race([
+        c.evaluate(`JSON.stringify((window.__cap || []).filter(a => a.author && a.author.sec_uid === ${JSON.stringify(secUid)}))`).then(JSON.parse),
+        sleep(20000).then(() => null),
+      ]);
+      const by = {}; for (const a of [...netCap, ...(pageRaw || [])]) if (a.author && a.author.sec_uid === secUid) by[a.aweme_id] = a;
+      all = Object.values(by);
+    } catch {}
+    let images = 0; const rows = []; let nickname = "";
     for (const a of all) {
       nickname = nickname || a.author.nickname || "";
       const br = ((a.video && a.video.bit_rate) || []).slice().sort((x, y) => y.bit_rate - x.bit_rate)[0];
@@ -225,8 +279,10 @@ async function harvest(secUid) {
     }
     return { nickname, rows, images, total: all.length, works };
   } finally {
-    try { await c.send("Page.close"); } catch {}
-    c.close();
+    // never await CDP here: a hung Page.close left the top-level await
+    // unsettled (exit 13). the tab is torn down over plain HTTP instead.
+    try { fetch(`http://127.0.0.1:${PORT}/json/close/${tabId}`).catch(() => {}); } catch {}
+    try { c.close(); } catch {}
   }
 }
 
@@ -299,6 +355,7 @@ if (flag("--single")) {
   const rowsFile = path.join(os.tmpdir(), `dy_single_${vid}.tsv`);
   fs.writeFileSync(rowsFile, d.row, "utf8");
   log("DEST " + dest);
+  adoptRunLog(dest);
   await runDownload(rowsFile, dest, d.nickname, 1);
 }
 
@@ -314,8 +371,20 @@ if (h.works && h.total < h.works) log(`WARNING: captured ${h.total} of ${h.works
 
 const dest = path.join(DEST_ROOT, safe(h.nickname) || secUid.slice(0, 16));
 fs.mkdirSync(dest, { recursive: true });
-const rowsFile = flag("--harvest-only") ? path.join(dest, "_rows.tsv") : path.join(os.tmpdir(), `dy_rows_${secUid.slice(-16)}.tsv`);
-fs.writeFileSync(rowsFile, h.rows.join("\n"), "utf8");
+const savedRows = path.join(dest, "_rows.tsv");
+let rowsFile;
+if (flag("--rows")) {
+  rowsFile = args[args.indexOf("--rows") + 1]; // resume/mop-up from a saved list
+  log("ROWS " + rowsFile);
+} else if (flag("--harvest-only")) {
+  rowsFile = savedRows;
+  fs.writeFileSync(rowsFile, h.rows.join("\n"), "utf8");
+} else {
+  rowsFile = path.join(os.tmpdir(), `dy_rows_${secUid.slice(-16)}.tsv`);
+  fs.writeFileSync(rowsFile, h.rows.join("\n"), "utf8");
+}
 log("DEST " + dest);
+adoptRunLog(dest);
 if (flag("--harvest-only")) process.exit(0);
-await runDownload(rowsFile, dest, h.nickname, h.rows.length);
+const nRows = flag("--rows") ? fs.readFileSync(rowsFile, "utf8").split("\n").filter(Boolean).length : h.rows.length;
+await runDownload(rowsFile, dest, h.nickname, nRows);
